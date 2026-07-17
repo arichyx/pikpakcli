@@ -2,6 +2,7 @@ package download
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/mattn/go-runewidth"
 	"github.com/spf13/cobra"
 	"github.com/vbauerster/mpb/v8"
+	"github.com/vbauerster/mpb/v8/cwriter"
 	"github.com/vbauerster/mpb/v8/decor"
 )
 
@@ -81,6 +83,7 @@ var clipper timeClipper = ffmpegClipper{}
 var (
 	downloadedOkCount   int64
 	downloadedFailCount int64
+	downloadedSkipCount int64
 )
 
 type warpFile struct {
@@ -97,6 +100,14 @@ const progressNameMaxWidth = 36
 
 var stdoutIsTerminal = func() bool {
 	return isatty.IsTerminal(os.Stdout.Fd())
+}
+
+var stdoutTerminalWidth = func() int {
+	width, _, err := cwriter.GetSize(int(os.Stdout.Fd()))
+	if err != nil || width < 2 {
+		return 80
+	}
+	return width
 }
 
 func init() {
@@ -137,8 +148,9 @@ func handleDownload(cmd *cobra.Command, p *api.PikPak, args []string) {
 
 	ok := atomic.LoadInt64(&downloadedOkCount)
 	fail := atomic.LoadInt64(&downloadedFailCount)
-	if ok+fail > 0 {
-		fmt.Printf("下载完成：成功 %d，失败 %d\n", ok, fail)
+	skip := atomic.LoadInt64(&downloadedSkipCount)
+	if ok+fail+skip > 0 {
+		fmt.Printf("下载完成：成功 %d，失败 %d，跳过 %d\n", ok, fail, skip)
 	}
 }
 
@@ -331,15 +343,95 @@ func downloadFolder(p *api.PikPak, folderID string, rootOutput string) {
 	downloadStats(p, collectStat)
 }
 
+// inProgressFlagSuffix is the marker file written before a download starts and
+// removed only on success. Its presence means the file was mid-transfer.
+const inProgressFlagSuffix = ".pikpakclidownload"
+
+// localFileState classifies a planned download target by what is already on
+// disk locally. It mirrors the worker's own skip/resume decision so that
+// pre-filtering matches runtime behavior exactly.
+type localFileState int
+
+const (
+	localMissing    localFileState = iota // file absent -> fresh download
+	localInProgress                       // file present + in-progress flag -> resume
+	localComplete                         // file present, no flag -> skip
+)
+
+// classifyLocalFile inspects the local path (and its in-progress flag) and
+// reports the download state. On any stat error it leans toward "needs work",
+// since re-downloading with an HTTP Range request is safe and idempotent.
+func classifyLocalFile(path string) localFileState {
+	exists, err := utils.Exists(path)
+	if err != nil || !exists {
+		return localMissing
+	}
+	flagExists, err := utils.Exists(path + inProgressFlagSuffix)
+	if err != nil || flagExists {
+		return localInProgress
+	}
+	return localComplete
+}
+
+// partitionStats splits folder-collected targets into a tally by state and the
+// slice of targets that still need work (missing or in-progress). Already
+// complete targets are dropped from the pending slice so the download workers
+// and GetFile API calls skip them entirely on resume.
+func partitionStats(stats []warpStat) (completed, inProgress, missing int, pending []warpStat) {
+	pending = make([]warpStat, 0, len(stats))
+	for _, st := range stats {
+		switch classifyLocalFile(filepath.Join(st.output, st.s.Name)) {
+		case localComplete:
+			completed++
+		case localInProgress:
+			inProgress++
+			pending = append(pending, st)
+		default:
+			missing++
+			pending = append(pending, st)
+		}
+	}
+	return completed, inProgress, missing, pending
+}
+
+// printBatchPlan summarizes what a batch will do: how many targets are already
+// complete, how many will resume, and how many are fresh downloads. Categories
+// with a zero count are omitted; nothing is printed when the batch is empty.
+func printBatchPlan(completed, inProgress, missing int) {
+	var parts []string
+	if completed > 0 {
+		parts = append(parts, fmt.Sprintf("已完成 %d 个", completed))
+	}
+	if inProgress > 0 {
+		parts = append(parts, fmt.Sprintf("续传 %d 个", inProgress))
+	}
+	if missing > 0 {
+		parts = append(parts, fmt.Sprintf("新下载 %d 个", missing))
+	}
+	if len(parts) == 0 {
+		return
+	}
+	fmt.Printf("下载任务：%s\n", strings.Join(parts, "，"))
+}
+
 func downloadStats(p *api.PikPak, collectStat []warpStat) {
 	if len(collectStat) == 0 {
 		return
 	}
 
-	statCh := make(chan warpStat, len(collectStat))
+	completed, inProgress, missing, pending := partitionStats(collectStat)
+	atomic.AddInt64(&downloadedSkipCount, int64(completed))
+	printBatchPlan(completed, inProgress, missing)
+
+	if len(pending) == 0 {
+		fmt.Printf("全部 %d 个文件已下载完成\n", len(collectStat))
+		return
+	}
+
+	statCh := make(chan warpStat, len(pending))
 	statDone := make(chan struct{})
 
-	fileCh := make(chan warpFile, len(collectStat))
+	fileCh := make(chan warpFile, len(pending))
 	fileDone := make(chan struct{})
 
 	for i := 0; i < 4; i += 1 {
@@ -363,26 +455,27 @@ func downloadStats(p *api.PikPak, collectStat []warpStat) {
 		}(fileCh, statCh, statDone)
 	}
 
-	pb := startDownloadWorkers(fileCh, fileDone)
+	pb, session := startDownloadWorkers(fileCh, fileDone, len(collectStat), completed)
 
-	for i := 0; i < len(collectStat); i += 1 {
-		err := utils.CreateDirIfNotExist(collectStat[i].output)
+	for i := 0; i < len(pending); i += 1 {
+		err := utils.CreateDirIfNotExist(pending[i].output)
 		if err != nil {
 			fmt.Println("Create output directory failed")
 			logx.Error(err)
 			return
 		}
-		statCh <- collectStat[i]
+		statCh <- pending[i]
 	}
 	close(statCh)
 
-	for i := 0; i < len(collectStat); i += 1 {
+	for i := 0; i < len(pending); i += 1 {
 		<-statDone
 	}
 	close(statDone)
 
-	for i := 0; i < len(collectStat); i += 1 {
+	for i := 0; i < len(pending); i += 1 {
 		<-fileDone
+		session.tickTotal()
 	}
 	if pb != nil {
 		pb.Wait()
@@ -413,7 +506,7 @@ func recursive(p *api.PikPak, collectWarpFile *[]warpStat, parentId string, pare
 func downloadFiles(p *api.PikPak, files []warpFile) {
 	sendCh := make(chan warpFile, len(files))
 	receiveCh := make(chan struct{}, len(files))
-	pb := startDownloadWorkers(sendCh, receiveCh)
+	pb, _ := startDownloadWorkers(sendCh, receiveCh, len(files), 0)
 	for _, file := range files {
 		sendCh <- file
 	}
@@ -427,10 +520,13 @@ func downloadFiles(p *api.PikPak, files []warpFile) {
 	}
 }
 
-func startDownloadWorkers(sendCh <-chan warpFile, receiveCh chan<- struct{}) *mpb.Progress {
+func startDownloadWorkers(sendCh <-chan warpFile, receiveCh chan<- struct{}, totalFiles int, alreadyComplete int) (*mpb.Progress, *progressSession) {
 	var session *progressSession
 	if shouldDisplayProgress() {
 		session = &progressSession{pb: mpb.New(mpb.WithWidth(30))}
+		if totalFiles > 1 {
+			session.addTotalBar(totalFiles, alreadyComplete)
+		}
 	}
 
 	for i := 0; i < count; i++ {
@@ -438,28 +534,74 @@ func startDownloadWorkers(sendCh <-chan warpFile, receiveCh chan<- struct{}) *mp
 	}
 
 	if session != nil {
-		return session.pb
+		return session.pb, session
 	}
-	return nil
+	return nil, nil
 }
 
 func shouldDisplayProgress() bool {
 	return progress && stdoutIsTerminal()
 }
 
-// progressSession owns the mpb.Progress for one download batch and tracks the
-// order in which bars complete so finished downloads can float to the top.
+// progressSession owns the mpb.Progress for one download batch. Completed
+// files are written once above the live progress area instead of remaining as
+// bars, keeping the redrawn area bounded by the worker count.
 type progressSession struct {
-	pb        *mpb.Progress
-	doneOrder int64 // atomic; each completion gets a strictly lower priority
+	pb       *mpb.Progress
+	totalBar *mpb.Bar // pinned aggregate bar for multi-file batches
 }
 
-// completedPriority returns a priority that sorts above every still-running
-// bar (whose priorities are non-negative). Each call yields a lower value than
-// the previous, so the most recently finished bar lands on top.
-func (s *progressSession) completedPriority() int {
-	seq := atomic.AddInt64(&s.doneOrder, 1)
-	return -int(seq)
+func progressResultLine(warp warpFile, marker string, status string, terminalWidth int) string {
+	line := fmt.Sprintf("%s %s %s", marker, progressDisplayName(warp), status)
+	maxWidth := terminalWidth - 1
+	if maxWidth < 1 {
+		maxWidth = 1
+	}
+	return trimDisplayWidth(line, maxWidth) + "\n"
+}
+
+// printResult writes an immutable result line above the live bars. mpb only
+// moves the cursor over live rows, so these lines stay in scrollback without
+// being redrawn on every refresh.
+func (s *progressSession) printResult(warp warpFile, marker string, status string) {
+	if s == nil || s.pb == nil {
+		return
+	}
+	_, _ = s.pb.Write([]byte(progressResultLine(warp, marker, status, stdoutTerminalWidth())))
+}
+
+// addTotalBar creates the aggregate progress bar pinned above every live
+// per-file bar. alreadyComplete seeds the bar so a resumed batch opens at the
+// right count instead of zero.
+func (s *progressSession) addTotalBar(totalFiles int, alreadyComplete int) {
+	if s == nil {
+		return
+	}
+	s.totalBar = s.pb.AddBar(int64(totalFiles),
+		mpb.BarPriority(math.MinInt32),
+		mpb.PrependDecorators(
+			decor.Name("📦 总进度 ", decor.WCSyncSpace),
+			decor.Any(func(st decor.Statistics) string {
+				return fmt.Sprintf("%d / %d 个", st.Current, st.Total)
+			}, decor.WCSyncSpace),
+			decor.Percentage(decor.WCSyncSpace),
+		),
+		mpb.AppendDecorators(
+			decor.Name("ETA ", decor.WCSyncSpace),
+			decor.EwmaETA(decor.ET_STYLE_GO, 30, decor.WCSyncSpace),
+		),
+	)
+	if alreadyComplete > 0 {
+		s.totalBar.SetCurrent(int64(alreadyComplete))
+	}
+}
+
+// tickTotal advances the aggregate bar by one finished file. Nil-safe so the
+// no-progress path needs no guarding at the call sites.
+func (s *progressSession) tickTotal() {
+	if s != nil && s.totalBar != nil {
+		s.totalBar.IncrInt64(1)
+	}
 }
 
 func resolveDownloadTarget(p downloadTargetResolver, arg string) (api.FileStat, error) {
@@ -554,7 +696,7 @@ func download(inCh <-chan warpFile, out chan<- struct{}, session *progressSessio
 			out <- struct{}{}
 			continue
 		}
-		flag := path + ".pikpakclidownload"
+		flag := path + inProgressFlagSuffix
 		hasFlag, err := utils.Exists(flag)
 		if err != nil {
 			// logrus.Errorln("Access", flag, "Failed:", err)
@@ -584,11 +726,11 @@ func download(inCh <-chan warpFile, out chan<- struct{}, session *progressSessio
 
 		if session != nil {
 			bar = session.pb.AddBar(siz,
-				// On completion the bar filler is replaced with a done marker.
-				mpb.BarFillerOnComplete(" 已完成 "),
+				// Result lines are printed once through progressSession, so the
+				// completed bar must leave the dynamically redrawn area.
+				mpb.BarRemoveOnComplete(),
 				mpb.PrependDecorators(
-					// Status glyph: ↓ running, ✓ completed, ✗ aborted.
-					decor.OnComplete(decor.OnAbort(decor.Name("↓ "), "✗ "), "✓ "),
+					decor.Name("↓ "),
 					decor.Name(progressDisplayName(warp), decor.WC{W: progressNameMaxWidth + 2, C: decor.DSyncWidth}),
 					decor.CountersKibiByte("% .1f / % .1f", decor.WCSyncSpace),
 					decor.Percentage(decor.WCSyncSpace),
@@ -613,18 +755,19 @@ func download(inCh <-chan warpFile, out chan<- struct{}, session *progressSessio
 			}
 			os.Remove(flag)
 			if bar != nil {
+				session.printResult(warp, "✓", "已完成")
 				bar.SetTotal(siz, true)
-				// Float the finished bar above every still-running one.
-				bar.SetPriority(session.completedPriority())
 			}
 			atomic.AddInt64(&downloadedOkCount, 1)
 		} else {
 			if session == nil {
 				fmt.Println("Download failed:", warp.f.Name)
 				logx.Error(err)
+			} else {
+				session.printResult(warp, "✗", "下载失败")
 			}
 			if bar != nil {
-				bar.Abort(false)
+				bar.Abort(true)
 			}
 			atomic.AddInt64(&downloadedFailCount, 1)
 		}
