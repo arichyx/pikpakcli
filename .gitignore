@@ -1,5 +1,6 @@
 
 .vscode
+.DS_Store
 .pikpaksync.txt
 config.yml
 pikpakcli
