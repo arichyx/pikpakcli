@@ -7,11 +7,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/52funny/pikpakcli/conf"
 	"github.com/52funny/pikpakcli/internal/api"
 	"github.com/52funny/pikpakcli/internal/logx"
 	"github.com/52funny/pikpakcli/internal/utils"
+	"github.com/mattn/go-isatty"
+	"github.com/mattn/go-runewidth"
 	"github.com/spf13/cobra"
 	"github.com/vbauerster/mpb/v8"
 	"github.com/vbauerster/mpb/v8/decor"
@@ -73,6 +76,13 @@ var timeRangeSpec string
 
 var clipper timeClipper = ffmpegClipper{}
 
+// Cumulative tally for the final summary. Incremented from every download
+// worker, read once after all targets finish.
+var (
+	downloadedOkCount   int64
+	downloadedFailCount int64
+)
+
 type warpFile struct {
 	f      *api.File
 	output string
@@ -83,7 +93,11 @@ type warpStat struct {
 	output string
 }
 
-const progressNameMaxRunes = 36
+const progressNameMaxWidth = 36
+
+var stdoutIsTerminal = func() bool {
+	return isatty.IsTerminal(os.Stdout.Fd())
+}
 
 func init() {
 	DownloadCmd.Flags().IntVarP(&count, "count", "c", 1, "number of simultaneous downloads")
@@ -119,6 +133,12 @@ func handleDownload(cmd *cobra.Command, p *api.PikPak, args []string) {
 
 	for _, arg := range args {
 		downloadTarget(p, arg)
+	}
+
+	ok := atomic.LoadInt64(&downloadedOkCount)
+	fail := atomic.LoadInt64(&downloadedFailCount)
+	if ok+fail > 0 {
+		fmt.Printf("下载完成：成功 %d，失败 %d\n", ok, fail)
 	}
 }
 
@@ -408,19 +428,38 @@ func downloadFiles(p *api.PikPak, files []warpFile) {
 }
 
 func startDownloadWorkers(sendCh <-chan warpFile, receiveCh chan<- struct{}) *mpb.Progress {
-	var pb *mpb.Progress
-	if progress {
-		pb = mpb.New(
-			mpb.WithWidth(30),
-			mpb.WithAutoRefresh(),
-		)
+	var session *progressSession
+	if shouldDisplayProgress() {
+		session = &progressSession{pb: mpb.New(mpb.WithWidth(30))}
 	}
 
 	for i := 0; i < count; i++ {
-		go download(sendCh, receiveCh, pb)
+		go download(sendCh, receiveCh, session)
 	}
 
-	return pb
+	if session != nil {
+		return session.pb
+	}
+	return nil
+}
+
+func shouldDisplayProgress() bool {
+	return progress && stdoutIsTerminal()
+}
+
+// progressSession owns the mpb.Progress for one download batch and tracks the
+// order in which bars complete so finished downloads can float to the top.
+type progressSession struct {
+	pb        *mpb.Progress
+	doneOrder int64 // atomic; each completion gets a strictly lower priority
+}
+
+// completedPriority returns a priority that sorts above every still-running
+// bar (whose priorities are non-negative). Each call yields a lower value than
+// the previous, so the most recently finished bar lands on top.
+func (s *progressSession) completedPriority() int {
+	seq := atomic.AddInt64(&s.doneOrder, 1)
+	return -int(seq)
 }
 
 func resolveDownloadTarget(p downloadTargetResolver, arg string) (api.FileStat, error) {
@@ -488,21 +527,20 @@ func progressDisplayName(warp warpFile) string {
 	if base := filepath.Base(filepath.Clean(warp.output)); base != "." && base != string(filepath.Separator) && base != "" {
 		name = filepath.Join(base, name)
 	}
-	return trimRunes(name, progressNameMaxRunes)
+	return trimDisplayWidth(name, progressNameMaxWidth)
 }
 
-func trimRunes(value string, max int) string {
-	runes := []rune(value)
-	if len(runes) <= max {
+func trimDisplayWidth(value string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if runewidth.StringWidth(value) <= max {
 		return value
 	}
-	if max <= 3 {
-		return string(runes[:max])
-	}
-	return string(runes[:max-3]) + "..."
+	return runewidth.Truncate(value, max, "...")
 }
 
-func download(inCh <-chan warpFile, out chan<- struct{}, pb *mpb.Progress) {
+func download(inCh <-chan warpFile, out chan<- struct{}, session *progressSession) {
 	for {
 		warp, ok := <-inCh
 		if !ok {
@@ -544,10 +582,14 @@ func download(inCh <-chan warpFile, out chan<- struct{}, pb *mpb.Progress) {
 
 		var bar *mpb.Bar
 
-		if pb != nil {
-			bar = pb.AddBar(siz,
+		if session != nil {
+			bar = session.pb.AddBar(siz,
+				// On completion the bar filler is replaced with a done marker.
+				mpb.BarFillerOnComplete(" 已完成 "),
 				mpb.PrependDecorators(
-					decor.Name(progressDisplayName(warp), decor.WC{W: progressNameMaxRunes + 2, C: decor.DSyncWidth}),
+					// Status glyph: ↓ running, ✓ completed, ✗ aborted.
+					decor.OnComplete(decor.OnAbort(decor.Name("↓ "), "✗ "), "✓ "),
+					decor.Name(progressDisplayName(warp), decor.WC{W: progressNameMaxWidth + 2, C: decor.DSyncWidth}),
 					decor.CountersKibiByte("% .1f / % .1f", decor.WCSyncSpace),
 					decor.Percentage(decor.WCSyncSpace),
 				),
@@ -566,21 +608,25 @@ func download(inCh <-chan warpFile, out chan<- struct{}, pb *mpb.Progress) {
 		err = warp.f.Download(path, bar)
 		// if hasn't error then remove flag file
 		if err == nil {
-			if pb == nil {
+			if session == nil {
 				fmt.Println("Download", warp.f.Name, "Success")
 			}
 			os.Remove(flag)
 			if bar != nil {
 				bar.SetTotal(siz, true)
+				// Float the finished bar above every still-running one.
+				bar.SetPriority(session.completedPriority())
 			}
+			atomic.AddInt64(&downloadedOkCount, 1)
 		} else {
-			if pb == nil {
+			if session == nil {
 				fmt.Println("Download failed:", warp.f.Name)
 				logx.Error(err)
 			}
 			if bar != nil {
 				bar.Abort(false)
 			}
+			atomic.AddInt64(&downloadedFailCount, 1)
 		}
 		out <- struct{}{}
 	}
